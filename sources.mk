@@ -80,6 +80,7 @@ GAME_SRCS = \
 	src/net/proto47_server.cpp \
 	src/net/server_session.cpp \
 	src/net/chunk_data.cpp \
+	src/net/chunk_encode_18.cpp \
 	src/net/chunk_writer.cpp \
 	src/net/client_sync.cpp \
 	src/net/master_room.cpp \

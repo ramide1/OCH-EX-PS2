@@ -13,6 +13,7 @@
 #include "net/block_interact.h"
 #include "net/block_remap.h"
 #include "net/chunk_data.h"
+#include "net/chunk_encode_18.h"
 #include "net/master_directory.h"
 #include "net/master_relay_transport.h"
 #include "net/master_room.h"
@@ -1485,6 +1486,77 @@ void test_server_session_login_status_play() {
     CHECK(m_chat && m_ka && m_mv && m_set && m_st);
 }
 
+void test_chunk_encode_roundtrip() {
+    using namespace och::net;
+
+    ChunkData cd;
+    cd.chunk_x = 3;
+    cd.chunk_z = -7;
+    cd.full_chunk = true;
+    cd.has_biomes = true;
+    cd.blocks.assign(k_cd_blocks_size, 0);
+    cd.data.assign(k_cd_nibbles_size, 0);
+    for (int i = 0; i < k_cd_biomes_size; ++i) cd.biomes[i] = static_cast<std::uint8_t>(i);
+
+    struct Cell { int lx, lz, y; std::uint8_t id, meta; };
+    std::vector<Cell> cells;
+
+    auto put_java = [&](int lx, int lz, int y, std::uint8_t java_id, std::uint8_t java_meta) {
+        const RemappedBlockState m = remap_java18_block_state(java_id, java_meta);
+        const int col = (lx << 4) | lz;
+        cd.blocks[col * k_cd_column_blocks + y] = m.id;
+        const int di = col * k_cd_column_nibbles + (y >> 1);
+        if (y & 1)
+            cd.data[di] = static_cast<std::uint8_t>((cd.data[di] & 0x0F) | (m.metadata << 4));
+        else
+            cd.data[di] = static_cast<std::uint8_t>((cd.data[di] & 0xF0) | m.metadata);
+        cells.push_back({lx, lz, y, m.id, m.metadata});
+    };
+
+    put_java(1, 2, 0, 1, 0);       // stone, even-y low nibble, section 0
+    put_java(15, 15, 15, 35, 5);   // wool meta 5, odd-y high nibble
+    put_java(0, 0, 16, 2, 0);      // grass, section 1 boundary
+    put_java(7, 9, 70, 125, 0);    // Java 125 <-> OCH 157 swap, section 4
+    put_java(3, 4, 127, 3, 0);     // dirt at top, section 7, odd high nibble
+
+    const std::uint16_t mask = compute_present_sections_128(cd.blocks.data());
+    CHECK(mask == 0x93);  // sections 0,1,4,7
+
+    const auto frame = encode_map_chunk_packet(cd, mask);
+    CHECK(!frame.empty());
+
+    // Strip VarInt length + packet id to reach the S21 payload.
+    const FramePeekResult pk = peek_packet_frame(frame.data(), frame.size());
+    CHECK(pk.complete && pk.error == WireError::ok);
+    const std::uint8_t* body = frame.data() + pk.header_bytes;
+    ByteReader idr(body, pk.body_bytes);
+    const auto pid = idr.read_varint();
+    CHECK(pid.ok() && pid.value == 0x21);
+    const std::uint8_t* payload = body + idr.position();
+    const std::size_t payload_len = pk.body_bytes - idr.position();
+
+    ChunkData decoded;
+    const ChunkDataError err = decode_map_chunk(payload, payload_len, decoded, true);
+    CHECK(err == ChunkDataError::ok);
+    CHECK(decoded.chunk_x == 3 && decoded.chunk_z == -7);
+    CHECK(decoded.wire_mask == mask);
+
+    for (const Cell& c : cells) {
+        const int col = (c.lx << 4) | c.lz;
+        const std::uint8_t got_id = decoded.blocks[col * k_cd_column_blocks + c.y];
+        const int di = col * k_cd_column_nibbles + (c.y >> 1);
+        const std::uint8_t got_meta = (c.y & 1)
+            ? static_cast<std::uint8_t>((decoded.data[di] >> 4) & 0x0F)
+            : static_cast<std::uint8_t>(decoded.data[di] & 0x0F);
+        CHECK(got_id == c.id);
+        CHECK(got_meta == (c.meta & 0x0F));
+    }
+
+    // Biome region round-trips as well.
+    CHECK(decoded.has_biomes);
+    CHECK(decoded.biomes[0] == 0 && decoded.biomes[127] == 127 && decoded.biomes[255] == 255);
+}
+
 int main() {
     test_varint_and_varlong();
     test_primitives_and_pos();
@@ -1504,6 +1576,7 @@ int main() {
     test_master_room_and_relay();
     test_master_directory_parse();
     test_server_session_login_status_play();
+    test_chunk_encode_roundtrip();
     if (g_failed == 0) {
         std::printf("ALL NET UNIT TESTS PASSED\n");
         return 0;
